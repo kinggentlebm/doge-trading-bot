@@ -1,4 +1,17 @@
 {
-  "position": null,
+  "position": {
+    "pair": "XRP_USDT",
+    "l1_price": 0.9507,
+    "support": 0.94415,
+    "entries": [
+      {
+        "layer": 1,
+        "price": 0.9507,
+        "size_usd": 1.0,
+        "ts": 1795691498.3606315
+      }
+    ],
+    "avg_price": 0.9507
+  },
   "last_heartbeat": 1795674966.8385851
 }
