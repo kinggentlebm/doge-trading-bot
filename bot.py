@@ -1,20 +1,20 @@
 """
-Multi-Coin SNR + Trend Filter + Martingale — GitHub Actions REST Version
+Multi-Coin SNR + Trend Filter + Martingale + Daily Heartbeat
 State is persisted by committing state.json back to the repository.
 """
 import json, os, time, requests
 from datetime import datetime, timezone
 
 # ================= CONFIG =================
-# Add the coins you want to scan here (Must be Gate.io format)
-PAIRS = ["DOGE_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT", "BNB_USDT"] 
+# Add or remove coins here
+PAIRS = ["DOGE_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT", "BNB_USDT", "ADA_USDT", "TRX_USDT", "GRAM_USDT"] 
 
 TF = "4h"
 TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 STATE_FILE = "state.json"
 
-TOTAL_SIZE_USD = 10.0  # YOUR TOTAL BUDGET
+TOTAL_SIZE_USD = 10.0  # Set your actual budget here
 LAYER_SIZES = [0.10, 0.30, 0.60]
 L2_DROP = 0.02
 L3_DROP = 0.05
@@ -49,7 +49,7 @@ def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r") as f:
             return json.load(f)
-    return {"position": None}
+    return {"position": None, "last_heartbeat": 0}
 
 def save_state(state):
     with open(STATE_FILE, "w") as f:
@@ -175,15 +175,34 @@ def main():
     state = load_state()
     print(f"[{ts_now()}] Bot running. Current position: {state['position']}")
     
+    changed = False
+
+    # --- HEARTBEAT LOGIC ---
+    last_hb = state.get("last_heartbeat", 0)
+    now = time.time()
+    if now - last_hb > 86400: # 86400 seconds = 24 hours
+        ref_pair = state["position"]["pair"] if state["position"] else PAIRS[0]
+        ref_candles = fetch_candles(ref_pair, limit=1)
+        price_str = f"`{ref_candles[-1]['c']:.6f}`" if ref_candles else "N/A"
+        
+        tg(f"💓 *Daily Heartbeat* — Bot is alive.\n"
+           f"Status: {'Managing ' + state['position']['pair'] if state['position'] else 'Scanning ' + str(len(PAIRS)) + ' coins'}\n"
+           f"Reference Price ({ref_pair}): {price_str}\n"
+           f"Time: {ts_now()}")
+        state["last_heartbeat"] = now
+        changed = True
+    # -----------------------
+
     if state["position"] is not None:
         # We are in a trade. Only monitor this specific coin.
         pair = state["position"]["pair"]
         candles = fetch_candles(pair)
         if candles:
-            changed = check_layer_updates(candles[-1], state)
-            if changed:
-                save_state(state)
-                print("State updated.")
+            if check_layer_updates(candles[-1], state):
+                changed = True
+        if changed:
+            save_state(state)
+            print("State updated.")
         return
 
     # If we are NOT in a trade, scan all pairs.
@@ -199,11 +218,14 @@ def main():
         
         print(f"{pair} | Close: {latest['c']:.6f} | SMA50: {sma50:.6f} | Supports: {len(supports)}")
         
-        # If setup is found, enter trade and BREAK the loop (Sniper Rule: One trade at a time)
+        # If setup is found, enter trade and BREAK the loop
         if check_l1_entry(pair, latest, sma50, supports, state):
-            save_state(state)
+            changed = True
             print(f"Trade entered on {pair}. Stopping scan.")
             break 
+            
+    if changed:
+        save_state(state)
 
 if __name__ == "__main__":
     main()
