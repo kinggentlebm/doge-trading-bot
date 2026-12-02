@@ -1,20 +1,26 @@
 """
-Multi-Coin SNR + Trend Filter + Martingale + Daily Heartbeat
-State is persisted by committing state.json back to the repository.
+King's Strategy — Multi-Pair Crypto Bot (Gate.io spot, 4H)
+Scan: DOGE, ETH, SOL, XRP, BNB, ADA, TRX, GRAM
+State: list-based positions, no sniper rule
 """
+
 import json, os, time, requests
 from datetime import datetime, timezone
 
 # ================= CONFIG =================
-# Add or remove coins here
-PAIRS = ["DOGE_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT", "BNB_USDT", "ADA_USDT", "TRX_USDT", "GRAM_USDT"] 
+# Updated List of Pairs
+PAIRS = [
+    "DOGE_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT", 
+    "BNB_USDT", "ADA_USDT", "TRX_USDT", "GRAM_USDT"
+]
+DEFAULT_PAIR = "DOGE_USDT"  # used only for migration of legacy state
 
 TF = "4h"
 TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 STATE_FILE = "state.json"
 
-TOTAL_SIZE_USD = 10.0  # Set your actual budget here
+TOTAL_SIZE_USD = 10.0  # Set this to your actual total trading budget
 LAYER_SIZES = [0.10, 0.30, 0.60]
 L2_DROP = 0.02
 L3_DROP = 0.05
@@ -32,7 +38,7 @@ TOUCH_TOL_DOWN = 0.015
 REST = "https://api.gateio.ws/api/v4"
 
 # ================= HELPERS =================
-def tg(msg: str):
+def tg(msg):
     try:
         requests.post(
             f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
@@ -46,34 +52,39 @@ def ts_now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 def load_state():
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE, "r") as f:
-            return json.load(f)
-    return {"position": None, "last_heartbeat": 0}
+    if not os.path.exists(STATE_FILE):
+        return {"positions": []}
+    with open(STATE_FILE) as f:
+        state = json.load(f)
+    # ----- migrate old single-position format -----
+    state.setdefault("positions", [])
+    old = state.pop("position", None)
+    if old is not None:
+        old.setdefault("pair", DEFAULT_PAIR)
+        state["positions"].append(old)
+        print(f"Migrated legacy position for {old['pair']}")
+    return state
 
 def save_state(state):
     with open(STATE_FILE, "w") as f:
         json.dump(state, f, indent=2)
 
 def fetch_candles(pair, limit=250):
-    url = f"{REST}/spot/candlesticks"
-    params = {"currency_pair": pair, "interval": TF, "limit": limit}
-    try:
-        resp = requests.get(url, params=params, timeout=20)
-        resp.raise_for_status()
-        rows = resp.json()
-        candles = []
-        for r in rows:
-            if len(r) >= 8 and r[7] is False:
-                continue  # skip forming candle
-            candles.append({
-                "t": int(r[0]), "v": float(r[1]), "c": float(r[2]),
-                "h": float(r[3]), "l": float(r[4]), "o": float(r[5]),
-            })
-        return candles
-    except:
-        return []
+    r = requests.get(f"{REST}/spot/candlesticks",
+                     params={"currency_pair": pair, "interval": TF, "limit": limit},
+                     timeout=20)
+    r.raise_for_status()
+    rows = r.json()
+    out = []
+    for row in rows:
+        if len(row) >= 8 and row[7] is False:
+            continue  # skip forming candle
+        out.append({"t": int(row[0]), "v": float(row[1]),
+                    "c": float(row[2]), "h": float(row[3]),
+                    "l": float(row[4]), "o": float(row[5])})
+    return out
 
+# ================= ZONES / SMA =================
 def compute_sma(candles, n):
     if len(candles) < n:
         return None
@@ -99,133 +110,143 @@ def weighted_avg(entries):
     total = sum(e["size_usd"] for e in entries)
     return sum(e["price"] * e["size_usd"] for e in entries) / total
 
-# ================= CORE LOGIC =================
-def check_layer_updates(latest_candle, state):
-    pos = state["position"]
-    if pos is None:
-        return False
+# ================= MANAGE ONE POSITION =================
+def update_position(pos, latest):
+    """Mutates pos in place. Returns 'closed' | 'updated' | 'open'."""
     n = len(pos["entries"])
-    price = latest_candle["c"]
+    price = latest["c"]
+    pair = pos["pair"]
 
     # L2
     if n == 1 and price <= pos["l1_price"] * (1 - L2_DROP):
         size = TOTAL_SIZE_USD * LAYER_SIZES[1]
-        pos["entries"].append({"layer": 2, "price": price, "size_usd": size, "ts": time.time()})
+        pos["entries"].append({"layer": 2, "price": price,
+                               "size_usd": size, "ts": time.time()})
         pos["avg_price"] = weighted_avg(pos["entries"])
         tp = pos["avg_price"] * (1 + TP_PCT)
-        tg(f"🔵 *L2 ADD* — `{pos['pair']}`\nPrice: `{price:.6f}`\nSize: `${size:.2f}` (30%)\nNew Avg: `{pos['avg_price']:.6f}`\nTP: `{tp:.6f}` (+8%)\nTime: {ts_now()}")
-        return True
+        tg(f"🔵 *L2 ADD* — `{pair}`\nPrice: `{price:.6f}`\nSize: `${size:.0f}` (30%)\n"
+           f"New Avg: `{pos['avg_price']:.6f}`\nTP: `{tp:.6f}` (+8%)\nTime: {ts_now()}")
+        return "updated"
 
     # L3
     if n == 2 and price <= pos["l1_price"] * (1 - L3_DROP):
         size = TOTAL_SIZE_USD * LAYER_SIZES[2]
-        pos["entries"].append({"layer": 3, "price": price, "size_usd": size, "ts": time.time()})
+        pos["entries"].append({"layer": 3, "price": price,
+                               "size_usd": size, "ts": time.time()})
         pos["avg_price"] = weighted_avg(pos["entries"])
         pos["l3_price"] = price
         tp = pos["avg_price"] * (1 + TP_PCT)
         sl = price * (1 - SL_PCT)
-        tg(f"🔵 *L3 ADD* — `{pos['pair']}`\nPrice: `{price:.6f}`\nSize: `${size:.2f}` (60%)\nNew Avg: `{pos['avg_price']:.6f}`\nTP: `{tp:.6f}` (+8%)\nSL armed: `{sl:.6f}` (-3% below L3)\nTime: {ts_now()}")
-        return True
+        tg(f"🔵 *L3 ADD* — `{pair}`\nPrice: `{price:.6f}`\nSize: `${size:.0f}` (60%)\n"
+           f"New Avg: `{pos['avg_price']:.6f}`\nTP: `{tp:.6f}` (+8%)\n"
+           f"SL armed: `{sl:.6f}` (-3% below L3)\nTime: {ts_now()}")
+        return "updated"
 
     # TP
     tp = pos["avg_price"] * (1 + TP_PCT)
     if price >= tp:
         pnl = (tp - pos["avg_price"]) / pos["avg_price"] * 100
-        tg(f"✅ *TAKE PROFIT* — `{pos['pair']}`\nPrice: `{price:.6f}`\nAvg: `{pos['avg_price']:.6f}`\nGross: *+{pnl:.2f}%*\nLayers: {n}/3\nTime: {ts_now()}")
-        state["position"] = None
-        return True
+        tg(f"✅ *TAKE PROFIT* — `{pair}`\nPrice: `{price:.6f}`\n"
+           f"Avg: `{pos['avg_price']:.6f}`\nGross: *+{pnl:.2f}%*\n"
+           f"Layers: {n}/3\nTime: {ts_now()}")
+        return "closed"
 
-    # SL (only after L3)
+    # SL
     if "l3_price" in pos:
         sl = pos["l3_price"] * (1 - SL_PCT)
         if price <= sl:
             pnl = (price - pos["avg_price"]) / pos["avg_price"] * 100
-            tg(f"🛑 *STOP LOSS* — `{pos['pair']}`\nPrice: `{price:.6f}`\nAvg: `{pos['avg_price']:.6f}`\nNet: *{pnl:.2f}%*\nTime: {ts_now()}")
-            state["position"] = None
-            return True
+            tg(f"🛑 *STOP LOSS* — `{pair}`\nPrice: `{price:.6f}`\n"
+               f"Avg: `{pos['avg_price']:.6f}`\nNet: *{pnl:.2f}%*\nTime: {ts_now()}")
+            return "closed"
 
-    return False
+    return "open"
 
-def check_l1_entry(pair, latest_candle, sma50, supports, state):
-    if sma50 is None or latest_candle["c"] <= sma50:
-        return False
-    
+# ================= NEW ENTRY SCAN =================
+def scan_for_entry(pair, candles):
+    if len(candles) < SMA_LEN + SNR_LOOKBACK:
+        return None
+    sma50 = compute_sma(candles, SMA_LEN)
+    if sma50 is None:
+        return None
+
+    latest = candles[-1]
+    supports = detect_supports(candles[-SNR_LOOKBACK:])
+
+    if latest["c"] <= sma50:
+        return None  # long-only spot bot
+
     for sup in supports:
-        if sup >= latest_candle["c"]:
+        if sup >= latest["c"]:
             continue
-        touched = (latest_candle["l"] <= sup * (1 + TOUCH_TOL_UP)
-                   and latest_candle["l"] >= sup * (1 - TOUCH_TOL_DOWN)
-                   and latest_candle["c"] >= sup)
+        touched = (latest["l"] <= sup * (1 + TOUCH_TOL_UP)
+                   and latest["l"] >= sup * (1 - TOUCH_TOL_DOWN)
+                   and latest["c"] >= sup)
         if touched:
             size = TOTAL_SIZE_USD * LAYER_SIZES[0]
-            state["position"] = {
+            return {
                 "pair": pair,
-                "l1_price": latest_candle["c"],
+                "l1_price": latest["c"],
                 "support": sup,
-                "entries": [{"layer": 1, "price": latest_candle["c"], "size_usd": size, "ts": time.time()}],
-                "avg_price": latest_candle["c"],
+                "entries": [{"layer": 1, "price": latest["c"],
+                             "size_usd": size, "ts": time.time()}],
+                "avg_price": latest["c"],
             }
-            l2_trigger = latest_candle["c"] * (1 - L2_DROP)
-            tg(f"🟢 *L1 ENTRY* — `{pair}`\nSupport: `{sup:.6f}`\nEntry: `{latest_candle['c']:.6f}`\nSize: `${size:.2f}` (10%)\nNext: L2 @ `{l2_trigger:.6f}` (-2%)\nTP: `{latest_candle['c']*1.08:.6f}` (+8%)\nTime: {ts_now()}")
-            return True
-    return False
+    return None
 
 # ================= MAIN =================
 def main():
+    print(f"[{ts_now()}] Multi-pair scan")
     state = load_state()
-    print(f"[{ts_now()}] Bot running. Current position: {state['position']}")
-    
-    changed = False
+    print(f"Open positions: {[p['pair'] for p in state['positions']]}")
 
-    # --- HEARTBEAT LOGIC ---
-    last_hb = state.get("last_heartbeat", 0)
-    now = time.time()
-    if now - last_hb > 86400: # 86400 seconds = 24 hours
-        ref_pair = state["position"]["pair"] if state["position"] else PAIRS[0]
-        ref_candles = fetch_candles(ref_pair, limit=1)
-        price_str = f"`{ref_candles[-1]['c']:.6f}`" if ref_candles else "N/A"
-        
-        tg(f"💓 *Daily Heartbeat* — Bot is alive.\n"
-           f"Status: {'Managing ' + state['position']['pair'] if state['position'] else 'Scanning ' + str(len(PAIRS)) + ' coins'}\n"
-           f"Reference Price ({ref_pair}): {price_str}\n"
-           f"Time: {ts_now()}")
-        state["last_heartbeat"] = now
-        changed = True
-    # -----------------------
-
-    if state["position"] is not None:
-        # We are in a trade. Only monitor this specific coin.
-        pair = state["position"]["pair"]
-        candles = fetch_candles(pair)
-        if candles:
-            if check_layer_updates(candles[-1], state):
-                changed = True
-        if changed:
-            save_state(state)
-            print("State updated.")
-        return
-
-    # If we are NOT in a trade, scan all pairs.
-    for pair in PAIRS:
-        print(f"Scanning {pair}...")
-        candles = fetch_candles(pair)
-        if len(candles) < SMA_LEN:
+    # --- 1. Manage open positions ---
+    still_open = []
+    closed_this_run = set()
+    for pos in state["positions"]:
+        pair = pos["pair"]
+        try:
+            candles = fetch_candles(pair)
+        except Exception as e:
+            print(f"  {pair}: fetch failed ({e}) — keeping position")
+            still_open.append(pos)
             continue
-            
-        latest = candles[-1]
-        sma50 = compute_sma(candles, SMA_LEN)
-        supports = detect_supports(candles[-SNR_LOOKBACK:])
-        
-        print(f"{pair} | Close: {latest['c']:.6f} | SMA50: {sma50:.6f} | Supports: {len(supports)}")
-        
-        # If setup is found, enter trade and BREAK the loop
-        if check_l1_entry(pair, latest, sma50, supports, state):
-            changed = True
-            print(f"Trade entered on {pair}. Stopping scan.")
-            break 
-            
-    if changed:
-        save_state(state)
+        if not candles:
+            still_open.append(pos)
+            continue
+        status = update_position(pos, candles[-1])
+        if status == "closed":
+            closed_this_run.add(pair)
+        else:
+            still_open.append(pos)
+    state["positions"] = still_open
+
+    # --- 2. Scan for new entries ---
+    open_pairs = {p["pair"] for p in state["positions"]} | closed_this_run
+    for pair in PAIRS:
+        if pair in open_pairs:
+            print(f"  {pair}: skipped (already open / just closed)")
+            continue
+        try:
+            candles = fetch_candles(pair)
+        except Exception as e:
+            print(f"  {pair}: fetch failed ({e})")
+            continue
+        new_pos = scan_for_entry(pair, candles)
+        if new_pos is None:
+            continue
+        state["positions"].append(new_pos)
+        l2_trigger = new_pos["l1_price"] * (1 - L2_DROP)
+        tg(f"🟢 *L1 ENTRY* — `{pair}`\n"
+           f"Support: `{new_pos['support']:.6f}`\n"
+           f"Entry: `{new_pos['l1_price']:.6f}`\n"
+           f"Size: `${TOTAL_SIZE_USD * LAYER_SIZES[0]:.0f}` (10%)\n"
+           f"Next: L2 @ `{l2_trigger:.6f}` (-2%)\n"
+           f"TP: `{new_pos['l1_price'] * 1.08:.6f}` (+8%)\n"
+           f"Time: {ts_now()}")
+
+    save_state(state)
+    print(f"Saved. Open positions now: {[p['pair'] for p in state['positions']]}")
 
 if __name__ == "__main__":
     main()
