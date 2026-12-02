@@ -1,23 +1,25 @@
 {
-  "position": {
-    "pair": "XRP_USDT",
-    "l1_price": 0.9507,
-    "support": 0.94415,
-    "entries": [
-      {
-        "layer": 1,
-        "price": 0.9507,
-        "size_usd": 1.0,
-        "ts": 1795691498.3606315
-      },
-      {
-        "layer": 2,
-        "price": 0.929,
-        "size_usd": 3.0,
-        "ts": 1795992982.5235236
-      }
-    ],
-    "avg_price": 0.934425
-  },
-  "last_heartbeat": 1796102210.6574807
+  "last_heartbeat": 1796102210.6574807,
+  "positions": [
+    {
+      "pair": "XRP_USDT",
+      "l1_price": 0.9507,
+      "support": 0.94415,
+      "entries": [
+        {
+          "layer": 1,
+          "price": 0.9507,
+          "size_usd": 1.0,
+          "ts": 1795691498.3606315
+        },
+        {
+          "layer": 2,
+          "price": 0.929,
+          "size_usd": 3.0,
+          "ts": 1795992982.5235236
+        }
+      ],
+      "avg_price": 0.934425
+    }
+  ]
 }
