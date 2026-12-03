@@ -2,26 +2,25 @@
 King's Strategy — Multi-Pair Crypto Bot (Gate.io spot, 4H)
 Scan: DOGE, ETH, SOL, XRP, BNB, ADA, TRX, GRAM
 State: list-based positions, no sniper rule
-Includes Daily Heartbeat
+Includes Detailed Daily Heartbeat
 """
 
 import json, os, time, requests
 from datetime import datetime, timezone
 
 # ================= CONFIG =================
-# Updated List of Pairs
 PAIRS = [
     "DOGE_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT", 
     "BNB_USDT", "ADA_USDT", "TRX_USDT", "GRAM_USDT"
 ]
-DEFAULT_PAIR = "DOGE_USDT"  # used only for migration of legacy state
+DEFAULT_PAIR = "DOGE_USDT"
 
 TF = "4h"
 TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 STATE_FILE = "state.json"
 
-TOTAL_SIZE_USD = 10.0  # Set this to your actual total trading budget
+TOTAL_SIZE_USD = 10.0  
 LAYER_SIZES = [0.10, 0.30, 0.60]
 L2_DROP = 0.02
 L3_DROP = 0.05
@@ -57,7 +56,6 @@ def load_state():
         return {"positions": [], "last_heartbeat": 0}
     with open(STATE_FILE) as f:
         state = json.load(f)
-    # ----- migrate old single-position format -----
     state.setdefault("positions", [])
     state.setdefault("last_heartbeat", 0)
     old = state.pop("position", None)
@@ -80,7 +78,7 @@ def fetch_candles(pair, limit=250):
     out = []
     for row in rows:
         if len(row) >= 8 and row[7] is False:
-            continue  # skip forming candle
+            continue
         out.append({"t": int(row[0]), "v": float(row[1]),
                     "c": float(row[2]), "h": float(row[3]),
                     "l": float(row[4]), "o": float(row[5])})
@@ -114,7 +112,6 @@ def weighted_avg(entries):
 
 # ================= MANAGE ONE POSITION =================
 def update_position(pos, latest):
-    """Mutates pos in place. Returns 'closed' | 'updated' | 'open'."""
     n = len(pos["entries"])
     price = latest["c"]
     pair = pos["pair"]
@@ -176,7 +173,7 @@ def scan_for_entry(pair, candles):
     supports = detect_supports(candles[-SNR_LOOKBACK:])
 
     if latest["c"] <= sma50:
-        return None  # long-only spot bot
+        return None
 
     for sup in supports:
         if sup >= latest["c"]:
@@ -202,13 +199,30 @@ def main():
     state = load_state()
     print(f"Open positions: {[p['pair'] for p in state['positions']]}")
 
-    # --- DAILY HEARTBEAT ---
+    # --- DETAILED DAILY HEARTBEAT ---
     last_hb = state.get("last_heartbeat", 0)
     now = time.time()
-    if now - last_hb > 86400: # 86400 seconds = 24 hours
+    if now - last_hb > 86400: 
+        pos_lines = []
+        if not state["positions"]:
+            pos_lines.append("No open trades.")
+        else:
+            for p in state["positions"]:
+                pair = p["pair"]
+                avg_price = p["avg_price"]
+                layers = len(p["entries"])
+                try:
+                    current_candles = fetch_candles(pair, limit=1)
+                    current_price = current_candles[-1]["c"] if current_candles else avg_price
+                    pnl = ((current_price - avg_price) / avg_price) * 100
+                    pos_lines.append(f"• {pair}: {layers}/3 Layers | Avg: {avg_price:.4f} | Now: {current_price:.4f} | PnL: {pnl:+.2f}%")
+                except:
+                    pos_lines.append(f"• {pair}: {layers}/3 Layers | Avg: {avg_price:.4f} (Fetch failed)")
+
+        status_report = "\n".join(pos_lines)
         tg(f"💓 *Crypto Bot Heartbeat*\n"
-           f"Status: Bot is alive and scanning {len(PAIRS)} pairs.\n"
-           f"Open positions: {len(state['positions'])}\n"
+           f"Status: Scanning {len(PAIRS)} pairs.\n"
+           f"*Open Trades:*\n{status_report}\n"
            f"Time: {ts_now()}")
         state["last_heartbeat"] = now
         save_state(state)
