@@ -2,6 +2,7 @@
 King's Strategy — Multi-Pair Crypto Bot (Gate.io spot, 4H)
 Scan: DOGE, ETH, SOL, XRP, BNB, ADA, TRX, GRAM
 State: list-based positions, no sniper rule
+Includes Daily Heartbeat
 """
 
 import json, os, time, requests
@@ -53,11 +54,12 @@ def ts_now():
 
 def load_state():
     if not os.path.exists(STATE_FILE):
-        return {"positions": []}
+        return {"positions": [], "last_heartbeat": 0}
     with open(STATE_FILE) as f:
         state = json.load(f)
     # ----- migrate old single-position format -----
     state.setdefault("positions", [])
+    state.setdefault("last_heartbeat", 0)
     old = state.pop("position", None)
     if old is not None:
         old.setdefault("pair", DEFAULT_PAIR)
@@ -200,6 +202,18 @@ def main():
     state = load_state()
     print(f"Open positions: {[p['pair'] for p in state['positions']]}")
 
+    # --- DAILY HEARTBEAT ---
+    last_hb = state.get("last_heartbeat", 0)
+    now = time.time()
+    if now - last_hb > 86400: # 86400 seconds = 24 hours
+        tg(f"💓 *Crypto Bot Heartbeat*\n"
+           f"Status: Bot is alive and scanning {len(PAIRS)} pairs.\n"
+           f"Open positions: {len(state['positions'])}\n"
+           f"Time: {ts_now()}")
+        state["last_heartbeat"] = now
+        save_state(state)
+    # -----------------------
+
     # --- 1. Manage open positions ---
     still_open = []
     closed_this_run = set()
@@ -227,6 +241,9 @@ def main():
         if pair in open_pairs:
             print(f"  {pair}: skipped (already open / just closed)")
             continue
+        
+        print(f"  Scanning {pair}...")
+        
         try:
             candles = fetch_candles(pair)
         except Exception as e:
