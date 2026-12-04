@@ -1,18 +1,14 @@
 """
 King's Strategy — Multi-Pair Crypto Bot (Gate.io spot, 4H)
-Scan: DOGE, ETH, SOL, XRP, BNB, ADA, TRX, GRAM
-State: list-based positions, no sniper rule
-Includes Detailed Daily Heartbeat
+Multi-position + daily heartbeat + chart on entry
 """
 
 import json, os, time, requests
 from datetime import datetime, timezone
 
 # ================= CONFIG =================
-PAIRS = [
-    "DOGE_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT", 
-    "BNB_USDT", "ADA_USDT", "TRX_USDT", "GRAM_USDT"
-]
+PAIRS = ["DOGE_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT", 
+    "BNB_USDT", "ADA_USDT", "TRX_USDT", "GRAM_USDT"]
 DEFAULT_PAIR = "DOGE_USDT"
 
 TF = "4h"
@@ -20,7 +16,7 @@ TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 STATE_FILE = "state.json"
 
-TOTAL_SIZE_USD = 10.0  
+TOTAL_SIZE_USD = 1000.0
 LAYER_SIZES = [0.10, 0.30, 0.60]
 L2_DROP = 0.02
 L3_DROP = 0.05
@@ -47,6 +43,42 @@ def tg(msg):
         )
     except Exception as e:
         print(f"telegram error: {e}")
+
+def tg_photo(caption, photo_path):
+    try:
+        with open(photo_path, "rb") as f:
+            requests.post(
+                f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
+                data={"chat_id": TG_CHAT_ID, "caption": caption, "parse_mode": "Markdown"},
+                files={"photo": f}, timeout=30,
+            )
+    except Exception as e:
+        print(f"telegram photo error: {e} — text fallback")
+        tg(caption)
+
+def build_chart(candles, title, lines, out_path="/tmp/chart.png"):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import mplfinance as mpf
+    import pandas as pd
+
+    df = pd.DataFrame(candles[-80:])
+    df["t"] = pd.to_datetime(df["t"], unit="s", utc=True)
+    df = df.set_index("t")
+    df = df.rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close"})
+
+    fig, axes = mpf.plot(df, type="candle", style="yahoo",
+                         title=title, returnfig=True, figsize=(12, 6))
+    ax = axes[0]
+    for price, color, label, ls in lines:
+        if price is None:
+            continue
+        ax.axhline(price, color=color, linestyle=ls, linewidth=1.2, label=label)
+    ax.legend(loc="upper left", fontsize=9)
+    fig.savefig(out_path, dpi=100, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
 
 def ts_now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -116,7 +148,6 @@ def update_position(pos, latest):
     price = latest["c"]
     pair = pos["pair"]
 
-    # L2
     if n == 1 and price <= pos["l1_price"] * (1 - L2_DROP):
         size = TOTAL_SIZE_USD * LAYER_SIZES[1]
         pos["entries"].append({"layer": 2, "price": price,
@@ -127,7 +158,6 @@ def update_position(pos, latest):
            f"New Avg: `{pos['avg_price']:.6f}`\nTP: `{tp:.6f}` (+8%)\nTime: {ts_now()}")
         return "updated"
 
-    # L3
     if n == 2 and price <= pos["l1_price"] * (1 - L3_DROP):
         size = TOTAL_SIZE_USD * LAYER_SIZES[2]
         pos["entries"].append({"layer": 3, "price": price,
@@ -141,7 +171,6 @@ def update_position(pos, latest):
            f"SL armed: `{sl:.6f}` (-3% below L3)\nTime: {ts_now()}")
         return "updated"
 
-    # TP
     tp = pos["avg_price"] * (1 + TP_PCT)
     if price >= tp:
         pnl = (tp - pos["avg_price"]) / pos["avg_price"] * 100
@@ -150,7 +179,6 @@ def update_position(pos, latest):
            f"Layers: {n}/3\nTime: {ts_now()}")
         return "closed"
 
-    # SL
     if "l3_price" in pos:
         sl = pos["l3_price"] * (1 - SL_PCT)
         if price <= sl:
@@ -202,7 +230,7 @@ def main():
     # --- DETAILED DAILY HEARTBEAT ---
     last_hb = state.get("last_heartbeat", 0)
     now = time.time()
-    if now - last_hb > 86400: 
+    if now - last_hb > 86400:
         pos_lines = []
         if not state["positions"]:
             pos_lines.append("No open trades.")
@@ -212,18 +240,19 @@ def main():
                 avg_price = p["avg_price"]
                 layers = len(p["entries"])
                 try:
-                    current_candles = fetch_candles(pair, limit=1)
+                    # FIX: limit=3 so we always get at least one closed candle
+                    current_candles = fetch_candles(pair, limit=3)
                     current_price = current_candles[-1]["c"] if current_candles else avg_price
                     pnl = ((current_price - avg_price) / avg_price) * 100
-                    pos_lines.append(f"• {pair}: {layers}/3 Layers | Avg: {avg_price:.4f} | Now: {current_price:.4f} | PnL: {pnl:+.2f}%")
+                    pos_lines.append(
+                        f"• {pair}: {layers}/3 Layers | Avg: {avg_price:.4f} | "
+                        f"Now: {current_price:.4f} | PnL: {pnl:+.2f}%")
                 except:
                     pos_lines.append(f"• {pair}: {layers}/3 Layers | Avg: {avg_price:.4f} (Fetch failed)")
 
         status_report = "\n".join(pos_lines)
-        tg(f"💓 *Crypto Bot Heartbeat*\n"
-           f"Status: Scanning {len(PAIRS)} pairs.\n"
-           f"*Open Trades:*\n{status_report}\n"
-           f"Time: {ts_now()}")
+        tg(f"💓 *Crypto Bot Heartbeat*\nStatus: Scanning {len(PAIRS)} pairs.\n"
+           f"*Open Trades:*\n{status_report}\nTime: {ts_now()}")
         state["last_heartbeat"] = now
         save_state(state)
     # -----------------------
@@ -255,9 +284,6 @@ def main():
         if pair in open_pairs:
             print(f"  {pair}: skipped (already open / just closed)")
             continue
-        
-        print(f"  Scanning {pair}...")
-        
         try:
             candles = fetch_candles(pair)
         except Exception as e:
@@ -266,15 +292,32 @@ def main():
         new_pos = scan_for_entry(pair, candles)
         if new_pos is None:
             continue
+
         state["positions"].append(new_pos)
         l2_trigger = new_pos["l1_price"] * (1 - L2_DROP)
-        tg(f"🟢 *L1 ENTRY* — `{pair}`\n"
-           f"Support: `{new_pos['support']:.6f}`\n"
-           f"Entry: `{new_pos['l1_price']:.6f}`\n"
-           f"Size: `${TOTAL_SIZE_USD * LAYER_SIZES[0]:.0f}` (10%)\n"
-           f"Next: L2 @ `{l2_trigger:.6f}` (-2%)\n"
-           f"TP: `{new_pos['l1_price'] * 1.08:.6f}` (+8%)\n"
-           f"Time: {ts_now()}")
+        tp_price = new_pos["l1_price"] * (1 + TP_PCT)
+        caption = (f"🟢 *L1 ENTRY* — `{pair}`\n"
+                   f"Support: `{new_pos['support']:.6f}`\n"
+                   f"Entry: `{new_pos['l1_price']:.6f}`\n"
+                   f"Size: `${TOTAL_SIZE_USD * LAYER_SIZES[0]:.0f}` (10%)\n"
+                   f"Next: L2 @ `{l2_trigger:.6f}` (-2%)\n"
+                   f"TP: `{tp_price:.6f}` (+8%)\n"
+                   f"Time: {ts_now()}")
+
+        try:
+            chart_path = build_chart(
+                candles,
+                title=f"{pair} — L1 Entry ({TF})",
+                lines=[
+                    (new_pos["support"], "orange", f"Support {new_pos['support']:.4f}", ":"),
+                    (new_pos["l1_price"], "blue", f"Entry {new_pos['l1_price']:.4f}", "--"),
+                    (tp_price, "green", f"TP {tp_price:.4f}", "--"),
+                ],
+            )
+            tg_photo(caption, chart_path)
+        except Exception as e:
+            print(f"chart failed for {pair}: {e}")
+            tg(caption)
 
     save_state(state)
     print(f"Saved. Open positions now: {[p['pair'] for p in state['positions']]}")
