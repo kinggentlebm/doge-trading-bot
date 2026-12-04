@@ -1,16 +1,13 @@
 """
 King's Strategy — Multi-Pair Crypto Bot (Gate.io spot, 4H)
-Multi-position + daily heartbeat + chart on entry
+Multi-position + daily heartbeat + chart on entry + diagnostics
 """
 
 import json, os, time, requests
 from datetime import datetime, timezone
 
 # ================= CONFIG =================
-PAIRS = [
-    "DOGE_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT", 
-    "BNB_USDT", "ADA_USDT", "TRX_USDT", "GRAM_USDT"
-]
+PAIRS = ["DOGE_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT", "BNB_USDT", "ADA_USDT", "TRX_USDT", "GRAM_USDT"]
 DEFAULT_PAIR = "DOGE_USDT"
 
 TF = "4h"
@@ -18,7 +15,7 @@ TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 STATE_FILE = "state.json"
 
-TOTAL_SIZE_USD = 10.0
+TOTAL_SIZE_USD = 1000.0
 LAYER_SIZES = [0.10, 0.30, 0.60]
 L2_DROP = 0.02
 L3_DROP = 0.05
@@ -194,17 +191,25 @@ def update_position(pos, latest):
 # ================= NEW ENTRY SCAN =================
 def scan_for_entry(pair, candles):
     if len(candles) < SMA_LEN + SNR_LOOKBACK:
+        print(f"  {pair}: not enough candles ({len(candles)})")
         return None
     sma50 = compute_sma(candles, SMA_LEN)
     if sma50 is None:
+        print(f"  {pair}: SMA50 not computable")
         return None
 
     latest = candles[-1]
     supports = detect_supports(candles[-SNR_LOOKBACK:])
 
     if latest["c"] <= sma50:
+        print(f"  {pair}: below SMA50 (downtrend)")
         return None
 
+    if not supports:
+        print(f"  {pair}: no support zones found")
+        return None
+
+    touched_any = False
     for sup in supports:
         if sup >= latest["c"]:
             continue
@@ -212,6 +217,7 @@ def scan_for_entry(pair, candles):
                    and latest["l"] >= sup * (1 - TOUCH_TOL_DOWN)
                    and latest["c"] >= sup)
         if touched:
+            touched_any = True
             size = TOTAL_SIZE_USD * LAYER_SIZES[0]
             return {
                 "pair": pair,
@@ -221,6 +227,9 @@ def scan_for_entry(pair, candles):
                              "size_usd": size, "ts": time.time()}],
                 "avg_price": latest["c"],
             }
+
+    if not touched_any:
+        print(f"  {pair}: no support zone touched")
     return None
 
 # ================= MAIN =================
@@ -263,6 +272,7 @@ def main():
     closed_this_run = set()
     for pos in state["positions"]:
         pair = pos["pair"]
+        print(f"  Managing {pair}...")
         try:
             candles = fetch_candles(pair)
         except Exception as e:
@@ -282,13 +292,10 @@ def main():
     # --- 2. Scan for new entries ---
     open_pairs = {p["pair"] for p in state["positions"]} | closed_this_run
     for pair in PAIRS:
+        print(f"  Scanning {pair}...")
         if pair in open_pairs:
             print(f"  {pair}: skipped (already open / just closed)")
             continue
-        
-        # --- THE MISSING PRINT STATEMENT IS BACK ---
-        print(f"  Scanning {pair}...")
-        
         try:
             candles = fetch_candles(pair)
         except Exception as e:
