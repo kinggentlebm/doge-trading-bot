@@ -3,7 +3,7 @@ name: DOGE Alert Bot
 on:
   schedule:
     - cron: '*/30 * * * *'  # Every 30 minutes
-  workflow_dispatch: {}       # Manual trigger for testing
+  workflow_dispatch: {}      # Manual trigger for testing
 
 # CRITICAL: Grant write permission for the git commit-back step
 permissions:
@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: doge-bot
-  cancel-in-progress: false   # Prevent overlapping runs from racing on state.json
+  cancel-in-progress: false  # Prevent overlapping runs from racing on state.json
 
 jobs:
   run-bot:
@@ -24,6 +24,16 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      # --- ADDED CACHE STEP HERE ---
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+      # -----------------------------
 
       - name: Install dependencies
         run: pip install -r requirements.txt
