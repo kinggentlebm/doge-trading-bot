@@ -7,8 +7,10 @@ import json, os, time, requests
 from datetime import datetime, timezone
 
 # ================= CONFIG =================
-PAIRS = ["DOGE_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT", 
-    "BNB_USDT", "ADA_USDT", "TRX_USDT", "GRAM_USDT"]
+PAIRS = [
+    "DOGE_USDT", "ETH_USDT", "SOL_USDT", "XRP_USDT", 
+    "BNB_USDT", "ADA_USDT", "TRX_USDT", "GRAM_USDT"
+]
 DEFAULT_PAIR = "DOGE_USDT"
 
 TF = "4h"
@@ -16,7 +18,7 @@ TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 STATE_FILE = "state.json"
 
-TOTAL_SIZE_USD = 1000.0
+TOTAL_SIZE_USD = 10.0
 LAYER_SIZES = [0.10, 0.30, 0.60]
 L2_DROP = 0.02
 L3_DROP = 0.05
@@ -240,7 +242,6 @@ def main():
                 avg_price = p["avg_price"]
                 layers = len(p["entries"])
                 try:
-                    # FIX: limit=3 so we always get at least one closed candle
                     current_candles = fetch_candles(pair, limit=3)
                     current_price = current_candles[-1]["c"] if current_candles else avg_price
                     pnl = ((current_price - avg_price) / avg_price) * 100
@@ -284,6 +285,10 @@ def main():
         if pair in open_pairs:
             print(f"  {pair}: skipped (already open / just closed)")
             continue
+        
+        # --- THE MISSING PRINT STATEMENT IS BACK ---
+        print(f"  Scanning {pair}...")
+        
         try:
             candles = fetch_candles(pair)
         except Exception as e:
