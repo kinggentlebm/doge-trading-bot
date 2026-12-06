@@ -1,7 +1,6 @@
 """
 King's Strategy — Multi-Pair Crypto Bot (Gate.io spot, 4H)
-Multi-position + heartbeat + chart + diagnostics + optional execution with balance check
-Trading math UNCHANGED: SMA50, SNR, Martingale, R:R 2.5
+Multi-position + heartbeat with chart + diagnostics + optional execution with balance check
 """
 
 import json, os, time, hmac, hashlib, requests
@@ -144,30 +143,22 @@ def gate_private_request(method, path, query="", body=None):
         url += f"?{query}"
     return requests.request(method, url, headers=headers, data=body_str, timeout=20)
 
-# ================= BALANCE CHECK (NEW) =================
 def get_spot_balance(currency="USDT"):
-    """
-    Returns (available_float, error_string_or_None).
-    Uses GET /spot/accounts?currency=USDT
-    """
     q = f"currency={currency}"
     try:
         r = gate_private_request("GET", "/api/v4/spot/accounts", query=q)
     except Exception as e:
         return None, f"balance fetch network error: {e}"
-
     if r.status_code != 200:
         return None, f"balance fetch HTTP {r.status_code}: {r.text[:200]}"
-
     try:
         data = r.json()
     except Exception:
         return None, "balance fetch returned non-JSON"
-
     for item in data:
         if item.get("currency") == currency:
             return float(item.get("available", 0)), None
-    return 0.0, None  # currency not in account = zero balance
+    return 0.0, None
 
 def get_pair_meta(pair):
     try:
@@ -179,30 +170,24 @@ def get_pair_meta(pair):
     return None
 
 def place_limit_order(pair, side, price, size_usd):
-    """Returns (order_id, None) on success or (None, error_string)."""
     meta = get_pair_meta(pair)
     if meta is None:
         return None, "could not fetch pair metadata"
-
     min_quote = float(meta.get("min_quote_amount") or 0)
     min_base = float(meta.get("min_base_amount") or 0)
     amount_prec = int(meta.get("amount_precision", 8))
     price_prec = int(meta.get("precision", 8))
-
     if size_usd < min_quote:
         return None, (f"size ${size_usd:.2f} below Gate.io API minimum "
                       f"${min_quote:.2f} (min_quote_amount)")
-
     amount = (Decimal(str(size_usd)) / Decimal(str(price))).quantize(
         Decimal(10) ** -amount_prec, rounding=ROUND_DOWN)
     price_d = Decimal(str(price)).quantize(
         Decimal(10) ** -price_prec, rounding=ROUND_DOWN)
-
     if amount <= 0:
         return None, f"computed amount {amount} is zero after precision rounding"
     if Decimal(str(min_base)) > 0 and amount < Decimal(str(min_base)):
         return None, f"amount {amount} below min_base_amount {min_base}"
-
     body = {
         "currency_pair": pair,
         "type": "limit",
@@ -216,10 +201,8 @@ def place_limit_order(pair, side, price, size_usd):
         r = gate_private_request("POST", "/api/v4/spot/orders", body=body)
     except Exception as e:
         return None, f"network error: {e}"
-
     if r.status_code not in (200, 201):
         return None, f"HTTP {r.status_code}: {r.text[:300]}"
-
     data = r.json()
     return data.get("id"), None
 
@@ -336,11 +319,9 @@ def reconcile_order(pos, current_price):
     pair = pos["pair"]
     if not oid:
         return "filled"
-
     o = get_order(pair, oid)
     if o is None:
         return "error"
-
     status = o.get("status")
     if status == "closed":
         pos["filled"] = True
@@ -349,14 +330,12 @@ def reconcile_order(pos, current_price):
         return "filled"
     if status == "cancelled":
         return "cancelled"
-
     if status == "open":
         if pos["dir"] == "buy":
             if current_price > pos["l1_price"] * (1 + CANCEL_IF_PAST_PCT):
                 if cancel_order(pair, oid):
                     return "cancelled"
         return "pending"
-
     return "pending"
 
 # ================= NEW ENTRY SCAN =================
@@ -419,11 +398,12 @@ def main():
     state = load_state()
     print(f"Open positions: {[p['pair'] for p in state['positions']]}")
 
-    # --- DETAILED DAILY HEARTBEAT ---
+    # --- DETAILED DAILY HEARTBEAT (with chart if positions exist) ---
     last_hb = state.get("last_heartbeat", 0)
     now = time.time()
     if now - last_hb > 86400:
         pos_lines = []
+        chart_jobs = []  # (pair, candles, pnl, layers)
         if not state["positions"]:
             pos_lines.append("No open trades.")
         else:
@@ -432,18 +412,57 @@ def main():
                 avg_price = p["avg_price"]
                 layers = len(p["entries"])
                 try:
-                    current_candles = fetch_candles(pair, limit=3)
+                    current_candles = fetch_candles(pair, limit=100)
                     current_price = current_candles[-1]["c"] if current_candles else avg_price
                     pnl = ((current_price - avg_price) / avg_price) * 100
                     pos_lines.append(
                         f"• {pair}: {layers}/3 Layers | Avg: {avg_price:.4f} | "
                         f"Now: {current_price:.4f} | PnL: {pnl:+.2f}%")
+                    chart_jobs.append((pair, current_candles, pnl, layers))
                 except:
                     pos_lines.append(f"• {pair}: {layers}/3 Layers | Avg: {avg_price:.4f} (Fetch failed)")
 
         status_report = "\n".join(pos_lines)
-        tg(f"💓 *Crypto Bot Heartbeat*\nStatus: Scanning {len(PAIRS)} pairs.\n"
-           f"*Open Trades:*\n{status_report}\nTime: {ts_now()}")
+        heartbeat_text = (f"💓 *Crypto Bot Heartbeat*\n"
+                          f"Status: Scanning {len(PAIRS)} pairs.\n"
+                          f"*Open Trades:*\n{status_report}\n"
+                          f"Time: {ts_now()}")
+
+        def _make_chart(pair, candles):
+            pos = next((p for p in state["positions"] if p["pair"] == pair), None)
+            if pos is None:
+                return None
+            tp_line = pos["avg_price"] * (1 + TP_PCT)
+            return build_chart(
+                candles,
+                title=f"{pair} — Heartbeat ({TF})",
+                lines=[
+                    (pos["avg_price"], "blue", f"Avg {pos['avg_price']:.4f}", "--"),
+                    (tp_line, "green", f"TP {tp_line:.4f}", "--"),
+                ],
+            )
+
+        if not chart_jobs:
+            tg(heartbeat_text)
+        elif len(chart_jobs) == 1:
+            pair, candles, pnl, layers = chart_jobs[0]
+            try:
+                chart_path = _make_chart(pair, candles)
+                tg_photo(heartbeat_text, chart_path)
+            except Exception as e:
+                print(f"heartbeat chart failed: {e}")
+                tg(heartbeat_text)
+        else:
+            tg(heartbeat_text)
+            for pair, candles, pnl, layers in chart_jobs:
+                try:
+                    chart_path = _make_chart(pair, candles)
+                    if chart_path is None:
+                        continue
+                    tg_photo(f"📊 `{pair}` — PnL {pnl:+.2f}% | {layers}/3 layers", chart_path)
+                except Exception as e:
+                    print(f"heartbeat chart failed for {pair}: {e}")
+
         state["last_heartbeat"] = now
         save_state(state)
     # -----------------------
@@ -528,7 +547,6 @@ def main():
 
         exec_line = ""
         if trading_enabled:
-            # ---- BALANCE CHECK (NEW) ----
             available, bal_err = get_spot_balance("USDT")
             if bal_err:
                 exec_line = f"\n❌ *Balance Check Failed:* {bal_err}"
@@ -547,7 +565,6 @@ def main():
                 state["cooldowns"][pair] = time.time()
                 save_state(state)
                 continue
-            # ------------------------------
 
             print(f"  {pair}: balance OK (${available:.2f} >= ${order_size:.2f}), placing order")
             oid, err = place_limit_order(pair, "buy", new_pos["l1_price"], order_size)
