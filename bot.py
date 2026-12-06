@@ -1,7 +1,7 @@
 """
 King's Strategy — Multi-Pair Crypto Bot (Gate.io spot, 4H)
-Multi-position + heartbeat + chart + diagnostics + optional Gate.io execution
-Trading math UNCHANGED: SMA50, SNR, Martingale, R:R 2.5, News Blackout (gold only)
+Multi-position + heartbeat + chart + diagnostics + optional execution with balance check
+Trading math UNCHANGED: SMA50, SNR, Martingale, R:R 2.5
 """
 
 import json, os, time, hmac, hashlib, requests
@@ -18,11 +18,10 @@ TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 STATE_FILE = "state.json"
 CONFIG_FILE = "config.json"
 
-# Gate.io execution credentials (only read if trading_enabled = true)
 GATE_API_KEY = os.environ.get("GATE_API_KEY", "")
 GATE_API_SECRET = os.environ.get("GATE_API_SECRET", "")
 
-TOTAL_SIZE_USD = 10.0          # total sub-account capital
+TOTAL_SIZE_USD = 10.0
 LAYER_SIZES = [0.10, 0.30, 0.60]
 L2_DROP = 0.02
 L3_DROP = 0.05
@@ -37,9 +36,9 @@ SNR_MIN_TOUCHES = 2
 TOUCH_TOL_UP = 0.005
 TOUCH_TOL_DOWN = 0.015
 
-AUTO_EXECUTE_LAYERS = False    # L2/L3 remain manual alerts
-CANCEL_IF_PAST_PCT = 0.005     # cancel open L1 if price moved >0.5% past entry
-COOLDOWN_SECONDS = 4 * 3600    # don't re-alert same pair after failed order
+AUTO_EXECUTE_LAYERS = False
+CANCEL_IF_PAST_PCT = 0.005
+COOLDOWN_SECONDS = 4 * 3600
 
 REST = "https://api.gateio.ws/api/v4"
 
@@ -144,6 +143,31 @@ def gate_private_request(method, path, query="", body=None):
     if query:
         url += f"?{query}"
     return requests.request(method, url, headers=headers, data=body_str, timeout=20)
+
+# ================= BALANCE CHECK (NEW) =================
+def get_spot_balance(currency="USDT"):
+    """
+    Returns (available_float, error_string_or_None).
+    Uses GET /spot/accounts?currency=USDT
+    """
+    q = f"currency={currency}"
+    try:
+        r = gate_private_request("GET", "/api/v4/spot/accounts", query=q)
+    except Exception as e:
+        return None, f"balance fetch network error: {e}"
+
+    if r.status_code != 200:
+        return None, f"balance fetch HTTP {r.status_code}: {r.text[:200]}"
+
+    try:
+        data = r.json()
+    except Exception:
+        return None, "balance fetch returned non-JSON"
+
+    for item in data:
+        if item.get("currency") == currency:
+            return float(item.get("available", 0)), None
+    return 0.0, None  # currency not in account = zero balance
 
 def get_pair_meta(pair):
     try:
@@ -308,11 +332,10 @@ def update_position(pos, latest):
 
 # ================= RECONCILE PENDING ORDERS =================
 def reconcile_order(pos, current_price):
-    """Returns 'filled' | 'pending' | 'cancelled' | 'error'."""
     oid = pos.get("order_id")
     pair = pos["pair"]
     if not oid:
-        return "filled"  # alert-only position has no order
+        return "filled"
 
     o = get_order(pair, oid)
     if o is None:
@@ -328,7 +351,6 @@ def reconcile_order(pos, current_price):
         return "cancelled"
 
     if status == "open":
-        # Cancel if price moved past entry by more than threshold
         if pos["dir"] == "buy":
             if current_price > pos["l1_price"] * (1 + CANCEL_IF_PAST_PCT):
                 if cancel_order(pair, oid):
@@ -444,7 +466,6 @@ def main():
 
         current_price = candles[-1]["c"]
 
-        # Reconcile pending order (auto-execution only)
         if trading_enabled and pos.get("order_id"):
             rec = reconcile_order(pos, current_price)
             if rec == "cancelled":
@@ -460,7 +481,6 @@ def main():
                 print(f"  {pair}: order status fetch failed — keeping")
                 still_open.append(pos)
                 continue
-            # rec == filled -> fall through to normal management
 
         if not pos.get("filled", True):
             still_open.append(pos)
@@ -488,7 +508,6 @@ def main():
             print(f"  {pair}: skipped (already open / just closed)")
             continue
 
-        # cooldown after failed execution
         cd = state["cooldowns"].get(pair, 0)
         if time.time() - cd < COOLDOWN_SECONDS:
             print(f"  {pair}: cooldown active")
@@ -509,7 +528,28 @@ def main():
 
         exec_line = ""
         if trading_enabled:
-            print(f"  {pair}: attempting limit order ${order_size:.2f} @ {new_pos['l1_price']:.6f}")
+            # ---- BALANCE CHECK (NEW) ----
+            available, bal_err = get_spot_balance("USDT")
+            if bal_err:
+                exec_line = f"\n❌ *Balance Check Failed:* {bal_err}"
+                print(f"  {pair}: balance check failed — {bal_err}")
+                tg(f"❌ *Balance Check Failed* — `{pair}`\n{bal_err}\nTime: {ts_now()}")
+                state["cooldowns"][pair] = time.time()
+                save_state(state)
+                continue
+
+            if available < order_size:
+                msg = (f"Insufficient USDT balance: "
+                       f"${available:.2f} available, ${order_size:.2f} needed")
+                exec_line = f"\n❌ *Order Failed:* {msg}"
+                print(f"  {pair}: {msg}")
+                tg(f"❌ *Order Failed* — `{pair}`\n{msg}\nTime: {ts_now()}")
+                state["cooldowns"][pair] = time.time()
+                save_state(state)
+                continue
+            # ------------------------------
+
+            print(f"  {pair}: balance OK (${available:.2f} >= ${order_size:.2f}), placing order")
             oid, err = place_limit_order(pair, "buy", new_pos["l1_price"], order_size)
             if err:
                 exec_line = f"\n❌ *Order Failed:* {err}"
