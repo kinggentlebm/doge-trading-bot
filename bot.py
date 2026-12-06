@@ -1,9 +1,11 @@
 """
 King's Strategy — Multi-Pair Crypto Bot (Gate.io spot, 4H)
-Multi-position + daily heartbeat + chart on entry + diagnostics
+Multi-position + heartbeat + chart + diagnostics + optional Gate.io execution
+Trading math UNCHANGED: SMA50, SNR, Martingale, R:R 2.5, News Blackout (gold only)
 """
 
-import json, os, time, requests
+import json, os, time, hmac, hashlib, requests
+from decimal import Decimal, ROUND_DOWN
 from datetime import datetime, timezone
 
 # ================= CONFIG =================
@@ -14,8 +16,13 @@ TF = "4h"
 TG_TOKEN = os.environ["TG_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 STATE_FILE = "state.json"
+CONFIG_FILE = "config.json"
 
-TOTAL_SIZE_USD = 10.0
+# Gate.io execution credentials (only read if trading_enabled = true)
+GATE_API_KEY = os.environ.get("GATE_API_KEY", "")
+GATE_API_SECRET = os.environ.get("GATE_API_SECRET", "")
+
+TOTAL_SIZE_USD = 10.0          # total sub-account capital
 LAYER_SIZES = [0.10, 0.30, 0.60]
 L2_DROP = 0.02
 L3_DROP = 0.05
@@ -30,9 +37,42 @@ SNR_MIN_TOUCHES = 2
 TOUCH_TOL_UP = 0.005
 TOUCH_TOL_DOWN = 0.015
 
+AUTO_EXECUTE_LAYERS = False    # L2/L3 remain manual alerts
+CANCEL_IF_PAST_PCT = 0.005     # cancel open L1 if price moved >0.5% past entry
+COOLDOWN_SECONDS = 4 * 3600    # don't re-alert same pair after failed order
+
 REST = "https://api.gateio.ws/api/v4"
 
-# ================= HELPERS =================
+# ================= CONFIG / STATE =================
+def load_config():
+    default = {"trading_enabled": False, "max_positions": 1}
+    if not os.path.exists(CONFIG_FILE):
+        return default
+    with open(CONFIG_FILE) as f:
+        cfg = json.load(f)
+    default.update(cfg)
+    return default
+
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return {"positions": [], "last_heartbeat": 0, "cooldowns": {}}
+    with open(STATE_FILE) as f:
+        state = json.load(f)
+    state.setdefault("positions", [])
+    state.setdefault("last_heartbeat", 0)
+    state.setdefault("cooldowns", {})
+    old = state.pop("position", None)
+    if old is not None:
+        old.setdefault("pair", DEFAULT_PAIR)
+        state["positions"].append(old)
+        print(f"Migrated legacy position for {old['pair']}")
+    return state
+
+def save_state(state):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
+
+# ================= TELEGRAM =================
 def tg(msg):
     try:
         requests.post(
@@ -55,6 +95,10 @@ def tg_photo(caption, photo_path):
         print(f"telegram photo error: {e} — text fallback")
         tg(caption)
 
+def ts_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+# ================= CHARTS =================
 def build_chart(candles, title, lines, out_path="/tmp/chart.png"):
     import matplotlib
     matplotlib.use("Agg")
@@ -79,27 +123,102 @@ def build_chart(candles, title, lines, out_path="/tmp/chart.png"):
     plt.close(fig)
     return out_path
 
-def ts_now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+# ================= GATE.IO SIGNING =================
+def gen_sign(method, url_path, query_string, body_string, timestamp):
+    body_hash = hashlib.sha512(body_string.encode()).hexdigest()
+    sign_str = f"{method}\n{url_path}\n{query_string}\n{body_hash}\n{timestamp}"
+    return hmac.new(GATE_API_SECRET.encode(), sign_str.encode(), hashlib.sha512).hexdigest()
 
-def load_state():
-    if not os.path.exists(STATE_FILE):
-        return {"positions": [], "last_heartbeat": 0}
-    with open(STATE_FILE) as f:
-        state = json.load(f)
-    state.setdefault("positions", [])
-    state.setdefault("last_heartbeat", 0)
-    old = state.pop("position", None)
-    if old is not None:
-        old.setdefault("pair", DEFAULT_PAIR)
-        state["positions"].append(old)
-        print(f"Migrated legacy position for {old['pair']}")
-    return state
+def gate_private_request(method, path, query="", body=None):
+    body_str = json.dumps(body, separators=(",", ":")) if body is not None else ""
+    ts = str(int(time.time()))
+    sign = gen_sign(method, path, query, body_str, ts)
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "KEY": GATE_API_KEY,
+        "SIGN": sign,
+        "Timestamp": ts,
+    }
+    url = f"https://api.gateio.ws{path}"
+    if query:
+        url += f"?{query}"
+    return requests.request(method, url, headers=headers, data=body_str, timeout=20)
 
-def save_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2)
+def get_pair_meta(pair):
+    try:
+        r = requests.get(f"{REST}/spot/currency_pairs/{pair}", timeout=15)
+        if r.status_code == 200:
+            return r.json()
+    except Exception as e:
+        print(f"meta fetch error {pair}: {e}")
+    return None
 
+def place_limit_order(pair, side, price, size_usd):
+    """Returns (order_id, None) on success or (None, error_string)."""
+    meta = get_pair_meta(pair)
+    if meta is None:
+        return None, "could not fetch pair metadata"
+
+    min_quote = float(meta.get("min_quote_amount") or 0)
+    min_base = float(meta.get("min_base_amount") or 0)
+    amount_prec = int(meta.get("amount_precision", 8))
+    price_prec = int(meta.get("precision", 8))
+
+    if size_usd < min_quote:
+        return None, (f"size ${size_usd:.2f} below Gate.io API minimum "
+                      f"${min_quote:.2f} (min_quote_amount)")
+
+    amount = (Decimal(str(size_usd)) / Decimal(str(price))).quantize(
+        Decimal(10) ** -amount_prec, rounding=ROUND_DOWN)
+    price_d = Decimal(str(price)).quantize(
+        Decimal(10) ** -price_prec, rounding=ROUND_DOWN)
+
+    if amount <= 0:
+        return None, f"computed amount {amount} is zero after precision rounding"
+    if Decimal(str(min_base)) > 0 and amount < Decimal(str(min_base)):
+        return None, f"amount {amount} below min_base_amount {min_base}"
+
+    body = {
+        "currency_pair": pair,
+        "type": "limit",
+        "side": side,
+        "price": str(price_d),
+        "amount": str(amount),
+        "time_in_force": "gtc",
+        "text": "t-kingbot",
+    }
+    try:
+        r = gate_private_request("POST", "/api/v4/spot/orders", body=body)
+    except Exception as e:
+        return None, f"network error: {e}"
+
+    if r.status_code not in (200, 201):
+        return None, f"HTTP {r.status_code}: {r.text[:300]}"
+
+    data = r.json()
+    return data.get("id"), None
+
+def get_order(pair, order_id):
+    q = f"currency_pair={pair}"
+    try:
+        r = gate_private_request("GET", f"/api/v4/spot/orders/{order_id}", query=q)
+        if r.status_code == 200:
+            return r.json()
+    except Exception as e:
+        print(f"get_order error: {e}")
+    return None
+
+def cancel_order(pair, order_id):
+    q = f"currency_pair={pair}"
+    try:
+        r = gate_private_request("DELETE", f"/api/v4/spot/orders/{order_id}", query=q)
+        return r.status_code in (200, 204)
+    except Exception as e:
+        print(f"cancel_order error: {e}")
+        return False
+
+# ================= DATA / MATH (UNCHANGED) =================
 def fetch_candles(pair, limit=250):
     r = requests.get(f"{REST}/spot/candlesticks",
                      params={"currency_pair": pair, "interval": TF, "limit": limit},
@@ -115,7 +234,6 @@ def fetch_candles(pair, limit=250):
                     "l": float(row[4]), "o": float(row[5])})
     return out
 
-# ================= ZONES / SMA =================
 def compute_sma(candles, n):
     if len(candles) < n:
         return None
@@ -188,6 +306,37 @@ def update_position(pos, latest):
 
     return "open"
 
+# ================= RECONCILE PENDING ORDERS =================
+def reconcile_order(pos, current_price):
+    """Returns 'filled' | 'pending' | 'cancelled' | 'error'."""
+    oid = pos.get("order_id")
+    pair = pos["pair"]
+    if not oid:
+        return "filled"  # alert-only position has no order
+
+    o = get_order(pair, oid)
+    if o is None:
+        return "error"
+
+    status = o.get("status")
+    if status == "closed":
+        pos["filled"] = True
+        pos.pop("order_id", None)
+        pos.pop("order_status", None)
+        return "filled"
+    if status == "cancelled":
+        return "cancelled"
+
+    if status == "open":
+        # Cancel if price moved past entry by more than threshold
+        if pos["dir"] == "buy":
+            if current_price > pos["l1_price"] * (1 + CANCEL_IF_PAST_PCT):
+                if cancel_order(pair, oid):
+                    return "cancelled"
+        return "pending"
+
+    return "pending"
+
 # ================= NEW ENTRY SCAN =================
 def scan_for_entry(pair, candles):
     if len(candles) < SMA_LEN + SNR_LOOKBACK:
@@ -226,6 +375,8 @@ def scan_for_entry(pair, candles):
                 "entries": [{"layer": 1, "price": latest["c"],
                              "size_usd": size, "ts": time.time()}],
                 "avg_price": latest["c"],
+                "dir": "buy",
+                "filled": False,
             }
 
     if not touched_any:
@@ -234,7 +385,15 @@ def scan_for_entry(pair, candles):
 
 # ================= MAIN =================
 def main():
-    print(f"[{ts_now()}] Multi-pair scan")
+    cfg = load_config()
+    trading_enabled = bool(cfg.get("trading_enabled", False))
+    max_positions = int(cfg.get("max_positions", 1))
+
+    if trading_enabled and (not GATE_API_KEY or not GATE_API_SECRET):
+        print("trading_enabled=true but GATE_API_KEY/SECRET missing — falling back to alerts")
+        trading_enabled = False
+
+    print(f"[{ts_now()}] Multi-pair scan | trading_enabled={trading_enabled} | max_positions={max_positions}")
     state = load_state()
     print(f"Open positions: {[p['pair'] for p in state['positions']]}")
 
@@ -267,7 +426,7 @@ def main():
         save_state(state)
     # -----------------------
 
-    # --- 1. Manage open positions ---
+    # --- 1. Manage / reconcile open positions ---
     still_open = []
     closed_this_run = set()
     for pos in state["positions"]:
@@ -282,6 +441,31 @@ def main():
         if not candles:
             still_open.append(pos)
             continue
+
+        current_price = candles[-1]["c"]
+
+        # Reconcile pending order (auto-execution only)
+        if trading_enabled and pos.get("order_id"):
+            rec = reconcile_order(pos, current_price)
+            if rec == "cancelled":
+                tg(f"🚫 *Order Cancelled* — `{pair}`\n"
+                   f"Limit order did not fill and was cancelled.\nTime: {ts_now()}")
+                closed_this_run.add(pair)
+                continue
+            if rec == "pending":
+                print(f"  {pair}: order still pending")
+                still_open.append(pos)
+                continue
+            if rec == "error":
+                print(f"  {pair}: order status fetch failed — keeping")
+                still_open.append(pos)
+                continue
+            # rec == filled -> fall through to normal management
+
+        if not pos.get("filled", True):
+            still_open.append(pos)
+            continue
+
         status = update_position(pos, candles[-1])
         if status == "closed":
             closed_this_run.add(pair)
@@ -291,11 +475,25 @@ def main():
 
     # --- 2. Scan for new entries ---
     open_pairs = {p["pair"] for p in state["positions"]} | closed_this_run
+    slots = max_positions - len(state["positions"])
+
+    if slots <= 0:
+        print(f"  position cap reached ({max_positions}) — skipping new scans")
+
     for pair in PAIRS:
+        if slots <= 0:
+            break
         print(f"  Scanning {pair}...")
         if pair in open_pairs:
             print(f"  {pair}: skipped (already open / just closed)")
             continue
+
+        # cooldown after failed execution
+        cd = state["cooldowns"].get(pair, 0)
+        if time.time() - cd < COOLDOWN_SECONDS:
+            print(f"  {pair}: cooldown active")
+            continue
+
         try:
             candles = fetch_candles(pair)
         except Exception as e:
@@ -305,16 +503,38 @@ def main():
         if new_pos is None:
             continue
 
-        state["positions"].append(new_pos)
         l2_trigger = new_pos["l1_price"] * (1 - L2_DROP)
         tp_price = new_pos["l1_price"] * (1 + TP_PCT)
+        order_size = TOTAL_SIZE_USD / max_positions
+
+        exec_line = ""
+        if trading_enabled:
+            print(f"  {pair}: attempting limit order ${order_size:.2f} @ {new_pos['l1_price']:.6f}")
+            oid, err = place_limit_order(pair, "buy", new_pos["l1_price"], order_size)
+            if err:
+                exec_line = f"\n❌ *Order Failed:* {err}"
+                print(f"  {pair}: order failed — {err}")
+                tg(f"❌ *Order Failed* — `{pair}`\n{err}\nTime: {ts_now()}")
+                state["cooldowns"][pair] = time.time()
+                save_state(state)
+                continue
+            new_pos["order_id"] = oid
+            new_pos["order_status"] = "open"
+            exec_line = f"\n✅ *Order Executed on Gate.io* (id `{oid}`)"
+            print(f"  {pair}: order placed id={oid}")
+        else:
+            new_pos["filled"] = True
+
+        state["positions"].append(new_pos)
+        slots -= 1
+
         caption = (f"🟢 *L1 ENTRY* — `{pair}`\n"
                    f"Support: `{new_pos['support']:.6f}`\n"
                    f"Entry: `{new_pos['l1_price']:.6f}`\n"
-                   f"Size: `${TOTAL_SIZE_USD * LAYER_SIZES[0]:.0f}` (10%)\n"
+                   f"Size: `${order_size:.2f}`\n"
                    f"Next: L2 @ `{l2_trigger:.6f}` (-2%)\n"
                    f"TP: `{tp_price:.6f}` (+8%)\n"
-                   f"Time: {ts_now()}")
+                   f"Time: {ts_now()}{exec_line}")
 
         try:
             chart_path = build_chart(
