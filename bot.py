@@ -1,6 +1,7 @@
 """
 King's Strategy — Multi-Pair Crypto Bot (Gate.io spot, 4H)
-Multi-position + heartbeat with chart + diagnostics + optional execution with balance check
+Multi-position + heartbeat w/ chart + diagnostics + optional execution
+Alert-only signals when max_positions reached (not tracked as positions)
 """
 
 import json, os, time, hmac, hashlib, requests
@@ -37,7 +38,7 @@ TOUCH_TOL_DOWN = 0.015
 
 AUTO_EXECUTE_LAYERS = False
 CANCEL_IF_PAST_PCT = 0.005
-COOLDOWN_SECONDS = 4 * 3600
+COOLDOWN_SECONDS = 4 * 3600          # failed-order cooldown (exec only)
 
 REST = "https://api.gateio.ws/api/v4"
 
@@ -53,12 +54,14 @@ def load_config():
 
 def load_state():
     if not os.path.exists(STATE_FILE):
-        return {"positions": [], "last_heartbeat": 0, "cooldowns": {}}
+        return {"positions": [], "last_heartbeat": 0,
+                "cooldowns": {}, "alert_history": {}}
     with open(STATE_FILE) as f:
         state = json.load(f)
     state.setdefault("positions", [])
     state.setdefault("last_heartbeat", 0)
     state.setdefault("cooldowns", {})
+    state.setdefault("alert_history", {})
     old = state.pop("position", None)
     if old is not None:
         old.setdefault("pair", DEFAULT_PAIR)
@@ -403,7 +406,7 @@ def main():
     now = time.time()
     if now - last_hb > 86400:
         pos_lines = []
-        chart_jobs = []  # (pair, candles, pnl, layers)
+        chart_jobs = []
         if not state["positions"]:
             pos_lines.append("No open trades.")
         else:
@@ -516,27 +519,38 @@ def main():
     open_pairs = {p["pair"] for p in state["positions"]} | closed_this_run
     slots = max_positions - len(state["positions"])
 
-    if slots <= 0:
-        print(f"  position cap reached ({max_positions}) — skipping new scans")
+    print(f"  Available slots: {slots}/{max_positions}")
 
     for pair in PAIRS:
-        if slots <= 0:
-            break
         print(f"  Scanning {pair}...")
         if pair in open_pairs:
             print(f"  {pair}: skipped (already open / just closed)")
             continue
 
-        cd = state["cooldowns"].get(pair, 0)
-        if time.time() - cd < COOLDOWN_SECONDS:
-            print(f"  {pair}: cooldown active")
-            continue
+        execute_this = trading_enabled and slots > 0
+        alert_only_due_to_max = trading_enabled and slots <= 0
+
+        # Execution cooldown: only when actually trying to place an order
+        if execute_this:
+            cd = state["cooldowns"].get(pair, 0)
+            if time.time() - cd < COOLDOWN_SECONDS:
+                print(f"  {pair}: cooldown active (order cooldown)")
+                continue
 
         try:
             candles = fetch_candles(pair)
         except Exception as e:
             print(f"  {pair}: fetch failed ({e})")
             continue
+        if not candles:
+            continue
+
+        # Alert-only dedup: one alert per pair per 4H candle
+        if alert_only_due_to_max:
+            if state["alert_history"].get(pair, 0) == candles[-1]["t"]:
+                print(f"  {pair}: already alerted this candle — skipping")
+                continue
+
         new_pos = scan_for_entry(pair, candles)
         if new_pos is None:
             continue
@@ -546,10 +560,10 @@ def main():
         order_size = TOTAL_SIZE_USD / max_positions
 
         exec_line = ""
-        if trading_enabled:
+
+        if execute_this:
             available, bal_err = get_spot_balance("USDT")
             if bal_err:
-                exec_line = f"\n❌ *Balance Check Failed:* {bal_err}"
                 print(f"  {pair}: balance check failed — {bal_err}")
                 tg(f"❌ *Balance Check Failed* — `{pair}`\n{bal_err}\nTime: {ts_now()}")
                 state["cooldowns"][pair] = time.time()
@@ -559,7 +573,6 @@ def main():
             if available < order_size:
                 msg = (f"Insufficient USDT balance: "
                        f"${available:.2f} available, ${order_size:.2f} needed")
-                exec_line = f"\n❌ *Order Failed:* {msg}"
                 print(f"  {pair}: {msg}")
                 tg(f"❌ *Order Failed* — `{pair}`\n{msg}\nTime: {ts_now()}")
                 state["cooldowns"][pair] = time.time()
@@ -569,7 +582,6 @@ def main():
             print(f"  {pair}: balance OK (${available:.2f} >= ${order_size:.2f}), placing order")
             oid, err = place_limit_order(pair, "buy", new_pos["l1_price"], order_size)
             if err:
-                exec_line = f"\n❌ *Order Failed:* {err}"
                 print(f"  {pair}: order failed — {err}")
                 tg(f"❌ *Order Failed* — `{pair}`\n{err}\nTime: {ts_now()}")
                 state["cooldowns"][pair] = time.time()
@@ -579,11 +591,19 @@ def main():
             new_pos["order_status"] = "open"
             exec_line = f"\n✅ *Order Executed on Gate.io* (id `{oid}`)"
             print(f"  {pair}: order placed id={oid}")
-        else:
-            new_pos["filled"] = True
+            state["positions"].append(new_pos)
+            slots -= 1
 
-        state["positions"].append(new_pos)
-        slots -= 1
+        elif alert_only_due_to_max:
+            exec_line = f"\n⚠️ *Alert Only: Max positions reached* ({max_positions}/{max_positions})"
+            state["alert_history"][pair] = candles[-1]["t"]
+            print(f"  {pair}: max positions reached — alert only (not tracked)")
+            # NOTE: intentionally NOT added to state["positions"]
+
+        else:
+            # trading_enabled=False — original alert-only behavior (tracked)
+            new_pos["filled"] = True
+            state["positions"].append(new_pos)
 
         caption = (f"🟢 *L1 ENTRY* — `{pair}`\n"
                    f"Support: `{new_pos['support']:.6f}`\n"
