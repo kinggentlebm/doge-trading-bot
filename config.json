@@ -1,4 +1,4 @@
 {
-  "trading_enabled": false,
+  "trading_enabled": true,
   "max_positions": 1
 }
