@@ -1,6 +1,8 @@
 {
   "last_heartbeat": 1797497965.6398294,
   "positions": [],
-  "cooldowns": {},
+  "cooldowns": {
+    "GRAM_USDT": 1797521937.2660758
+  },
   "alert_history": {}
 }
